@@ -32,6 +32,10 @@ typedef struct {
         double error;
 
         /* TASK: Do you need any thread local state for synchronization? */
+        /* Padding to prevent False Sharing */
+        /* A cache line is typically 64 bytes. 
+           We add a buffer so this struct is at least 64 bytes. */
+        char padding[64];
 } thread_info_t;
 
 /** Define to enable debug mode */
@@ -44,6 +48,8 @@ typedef struct {
 
 /** Vector with information about all active threads */
 thread_info_t *threads = NULL;
+pthread_barrier_t iteration_barrier;
+volatile int *iteration_progress;
 
 /** The global error for the last iteration */
 static double global_error;
@@ -67,7 +73,19 @@ gsi_init()
         global_error = gs_tolerance + 1;
 
         /* TASK: Initialize global variables here */
-}
+
+        iteration_progress = malloc(gs_nthreads * sizeof(int));
+
+        //initialize the barrier to wait for all threads after each iteration
+        pthread_barrier_init(&iteration_barrier, NULL, gs_nthreads);
+global_error = gs_tolerance + 1;
+
+// create a progress counter for every thread to track their progress in the iteration
+iteration_progress = (int *)malloc(gs_nthreads * sizeof(int));
+for (int i = 0; i < gs_nthreads; i++) {
+        iteration_progress[i] = 0;
+
+}}
 
 void
 gsi_finish()
@@ -77,6 +95,7 @@ gsi_finish()
         /* TASK: Be nice and cleanup the stuff you initialized in
          * gsi_init()
          */
+        pthread_barrier_destroy(&iteration_barrier);
 
         if (threads)
                 free(threads);
@@ -95,10 +114,17 @@ thread_sweep(int tid, int iter, int lbound, int rbound)
 
                 /* TASK: Wait for data to be available from the thread
                  * to the left */
+                if(tid > 0){
+                        while(iteration_progress[tid-1] < row){
+                                //wait for the thread to the left to finish the current row
+                                // Busy wait or use a condition variable.
+                        }
+                }
 
                 dprintf("%d: Starting on row: %d\n", tid, row);
 
                 /* Update this thread's part of the matrix */
+                
                 for (int col = lbound; col < rbound; col++) {
                         double new_value = 0.25 * (
                                 gs_matrix[GS_INDEX(row + 1, col)] +
@@ -112,6 +138,7 @@ thread_sweep(int tid, int iter, int lbound, int rbound)
 
                 /* TASK: Tell the thread to the right that this thread
                  * is done with the row */
+                iteration_progress[tid] = row;
 
                 dprintf("%d: row %d done\n", tid, row);
         }
@@ -131,6 +158,15 @@ thread_compute(void *_self)
 
         /* TASK: Compute bounds for this thread */
 
+        int column_per_thread = (gs_size - 2) / gs_nthreads;
+
+        // Start at 1 (to skip the boundary) + (thread id * chunk size)
+        lbound = 1 + tid * column_per_thread;
+
+        // End at lbound + chunk size
+        // Note: For the last thread, we ensure it reaches gs_size - 1
+        rbound = (tid == gs_nthreads - 1) ? (gs_size - 1) : (lbound + column_per_thread);
+
         gs_verbose_printf("%i: lbound: %i, rbound: %i\n",
                           tid, lbound, rbound);
 
@@ -141,6 +177,9 @@ thread_compute(void *_self)
 
                 thread_sweep(tid, iter, lbound, rbound);
 
+                // Barrier 1: wait for all thread to finish the math
+                pthread_barrier_wait(&iteration_barrier);
+
                 /* TASK: Update global error */
                 /* Note: The reduction should only be done by one
                  * thread after all threads have updated their local
@@ -148,9 +187,28 @@ thread_compute(void *_self)
                 /* Hint: Which thread is guaranteed to complete its
                  * sweep last? */
 
+                //one thread updates the global error after all threads have finished their sweep
+                if(tid==0){
+                        double total_error = 0.0;
+                        for(int i = 0; i < gs_nthreads; i++){
+                                total_error += threads[i].error;
+                        }
+                        global_error = total_error;
+
+                }
+
                 dprintf("%d: iteration %d done\n", tid, iter);
 
                 /* TASK: Iteration barrier */
+                //barrier2: wait for the thread that updates the global error to finish before starting the next iteration
+                pthread_barrier_wait(&iteration_barrier);
+
+                //reset the progress counter for the next iteration
+iteration_progress[tid] = 0;
+
+//barrier3: wait for all threads to reset their progress counter before starting the next iteration
+        pthread_barrier_wait(&iteration_barrier); 
+        // One more barrier to make sure everyone reset
         }
 
         gs_verbose_printf(
